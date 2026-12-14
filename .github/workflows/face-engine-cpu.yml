@@ -1,0 +1,105 @@
+# Runs the whole face-swap training pipeline from the private Call-time code on a
+# GitHub machine without a GPU, continues it once, then runs the exported model through
+# the live swap engine on a demo clip. Slow, and the model is useless, but every step
+# is the one the paid GPU run takes.
+name: Face engine (CPU check)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Call-time branch or commit
+        default: main
+
+concurrency:
+  group: face-engine-cpu
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DFL_COMMIT: e4b7543ffa1d73b26fce1e31852727f658ba490c
+  LIVEPORTRAIT_COMMIT: 9b294b3d0536135442ea73cb01e6cb3ca7029dd3
+  YUNET_URL: https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+  YUNET_SHA256: 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: malvisanochie1/Call-time
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+      - name: Work from the private code
+        run: |
+          shopt -s dotglob
+          mv src/* . && rmdir src
+      - name: Prepare the job
+        run: |
+          set -euo pipefail
+          job="$RUNNER_TEMP/job"; mkdir -p "$job"
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/KwaiVGI/LivePortrait.git "$RUNNER_TEMP/lp"
+          git -C "$RUNNER_TEMP/lp" show "$LIVEPORTRAIT_COMMIT:assets/examples/driving/d6.mp4" > "$job/source.mp4"
+          git -C "$RUNNER_TEMP/lp" show "$LIVEPORTRAIT_COMMIT:assets/examples/driving/d9.mp4" > "$job/driving.mp4"
+          cp cloud-worker/training/face_swap/{dfl_job.py,kaggle_kernel.py,requirements-dfl.txt} "$job/"
+          jq -n --arg commit "$DFL_COMMIT" '{
+            name: "cpu-check", dflCommit: $commit, sourceVideo: "source.mp4", drivingVideo: "driving.mp4",
+            resolution: 64, iterations: 100000, batchSize: 4, maxMinutes: 1.5, framesPerSecond: 3,
+            keepModel: true, cpuOnly: true
+          }' > "$job/job.json"
+      - name: Run the pipeline on the CPU
+        env:
+          CALLTIME_OUTPUT: ${{ github.workspace }}/results
+          CALLTIME_WORK: ${{ runner.temp }}/work
+          CALLTIME_DFL_ENV: ${{ runner.temp }}/dfl-env
+          CALLTIME_DFL: ${{ runner.temp }}/DeepFaceLab
+        run: python3 "$RUNNER_TEMP/job/kaggle_kernel.py"
+      - name: Continue from the kept faces and model
+        env:
+          CALLTIME_OUTPUT: ${{ github.workspace }}/results-continued
+          CALLTIME_WORK: ${{ runner.temp }}/work
+          CALLTIME_DFL_ENV: ${{ runner.temp }}/dfl-env
+          CALLTIME_DFL: ${{ runner.temp }}/DeepFaceLab
+        run: |
+          python3 "$RUNNER_TEMP/job/kaggle_kernel.py"
+          python3 - <<'CHECK'
+          import json
+          first = json.load(open("results/report.json"))
+          second = json.load(open("results-continued/report.json"))
+          print("first run:", first["iterations"], "rounds; continued run:", second["iterations"], "rounds")
+          assert second["iterations"] > first["iterations"], "The continued run did not build on the first"
+          assert "extract_seconds" not in second or second.get("src_faces") == first["src_faces"]
+          CHECK
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install the live swap engine and its models
+        run: |
+          pip install --quiet onnxruntime==1.22.0 ai-edge-litert==2.4.1 -e protocol -e cloud-worker
+          python cloud-worker/tools/fetch_face_swap_models.py --dest "$RUNNER_TEMP/models"
+          curl -fsSL -o "$RUNNER_TEMP/models/yunet.onnx" "$YUNET_URL"
+          echo "$YUNET_SHA256  $RUNNER_TEMP/models/yunet.onnx" | sha256sum -c -
+      - name: Swap faces live with the trained model
+        run: |
+          python cloud-worker/tools/verify_face_swap.py \
+            --model results-continued/model.dfm \
+            --models "$RUNNER_TEMP/models" \
+            --face-model "$RUNNER_TEMP/models/yunet.onnx" \
+            --clip "$RUNNER_TEMP/job/driving.mp4" \
+            --output face-swap-sheet.jpg
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: face-swap-sheet
+          path: face-swap-sheet.jpg
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Show the results
+        if: always()
+        run: cat results/status.json results/report.json 2>/dev/null || true

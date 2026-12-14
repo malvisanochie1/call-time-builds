@@ -1,0 +1,50 @@
+# Nightly encrypted (AES-256) backup of the Supabase database, kept on a private Modal
+# volume for 14 days, never as a download on this public repository.
+# Restore: modal volume get call-time-backups <file>, then gpg --decrypt and pg_restore.
+name: Database backup
+
+on:
+  schedule:
+    - cron: '43 1 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: database-backup
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - name: Dump and encrypt
+        run: |
+          set -euo pipefail
+          stamp=$(date -u +%Y%m%d-%H%M)
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          docker run --rm --user "$(id -u):$(id -g)" -e SUPABASE_DB_URL -v "$PWD:/backup" postgres:17-alpine \
+            sh -c 'pg_dump "$SUPABASE_DB_URL" --format=custom --no-owner --no-privileges \
+              --schema=public --schema=auth --schema=storage --file="/backup/call-time.dump"' 2>/dev/null \
+            || { echo "The database could not be read (check SUPABASE_DB_URL)."; exit 1; }
+          gpg --batch --yes --symmetric --cipher-algo AES256 --passphrase-fd 0 \
+            --output "call-time-$stamp.dump.gpg" call-time.dump <<< "$BACKUP_PASSPHRASE"
+          shred -u call-time.dump
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet "modal==1.7.0"
+      - name: Store on the private volume and keep the last 14
+        run: |
+          set -euo pipefail
+          modal volume create call-time-backups >/dev/null 2>&1 || true
+          modal volume put call-time-backups "call-time-$STAMP.dump.gpg" / >/dev/null
+          shred -u "call-time-$STAMP.dump.gpg"
+          modal volume ls call-time-backups / --json \
+            | python -c "import json, sys; names = sorted(e.get('Filename') or e.get('path') or e.get('name') for e in json.load(sys.stdin)); print('\n'.join(names[:-14]))" \
+            | while read -r old; do [ -n "$old" ] && modal volume rm call-time-backups "$old" >/dev/null; done
+          echo "Backup stored."

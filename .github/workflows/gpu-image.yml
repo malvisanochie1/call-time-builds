@@ -1,0 +1,49 @@
+# Builds the GPU worker image from the private Call-time code and pushes it to the
+# private Docker Hub repository.
+name: GPU worker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Call-time branch or commit
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-image
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space for the CUDA base image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v4
+        with:
+          repository: malvisanochie1/Call-time
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+      - name: Note the commit
+        id: commit
+        run: echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: src
+          file: src/cloud-worker/Dockerfile.gpu
+          push: true
+          provenance: false
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/call-time-worker-gpu:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/call-time-worker-gpu:${{ steps.commit.outputs.sha }}

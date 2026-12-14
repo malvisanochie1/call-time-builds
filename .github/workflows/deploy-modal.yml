@@ -1,0 +1,45 @@
+# Deploys the face-training service to Modal from the private Call-time code.
+# The log only says whether it worked; endpoint addresses are not printed.
+name: Deploy face training
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Call-time branch or commit
+        default: main
+
+permissions:
+  contents: read
+
+concurrency: deploy-modal
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: malvisanochie1/Call-time
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet "modal==1.7.0"
+      - name: Deploy
+        working-directory: src/cloud-worker/training/face_swap
+        run: |
+          if modal deploy modal_app.py > "$RUNNER_TEMP/deploy.log" 2>&1; then
+            echo "Deployed."
+          else
+            echo "Deploy failed:"
+            grep -iE "error|exception" "$RUNNER_TEMP/deploy.log" | sed -E 's#https://[^ ]+#<address>#g' | tail -20
+            exit 1
+          fi

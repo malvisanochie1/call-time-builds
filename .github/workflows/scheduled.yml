@@ -1,0 +1,52 @@
+# The dashboard's regular jobs: stop GPU workers past their deadline, keep the database
+# awake, and report the month's Modal spend. Nothing from the answers is printed.
+name: Scheduled jobs
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: scheduled
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      DASHBOARD_URL: ${{ secrets.DASHBOARD_PUBLIC_URL }}
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - name: Stop GPU workers past their deadline
+        run: |
+          curl --fail --silent --output /dev/null --max-time 60 \
+            -H "Authorization: Bearer ${CRON_SECRET}" "${DASHBOARD_URL%/}/api/cron/gpu-guard"
+          echo "Done."
+      - name: Keep the database awake
+        run: |
+          curl --fail --silent --output /dev/null --max-time 30 --retry 3 --retry-delay 20 "${DASHBOARD_URL%/}/api/health"
+          echo "Done."
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet "modal==1.7.0"
+      - name: Report this month's Modal spend
+        shell: python
+        run: |
+          import json, os, urllib.request
+          import modal
+
+          summary = modal.Workspace.from_context().billing.summary()
+          request = urllib.request.Request(
+              os.environ["DASHBOARD_URL"].rstrip("/") + "/api/cron/modal-usage",
+              data=json.dumps({"month": f"{summary.start:%Y-%m}-01", "usedUsd": round(float(summary.metered_cost), 4)}).encode(),
+              headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["CRON_SECRET"]},
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=60):
+              pass
+          print("Done.")
