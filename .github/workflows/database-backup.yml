@@ -42,9 +42,11 @@ jobs:
         run: |
           set -euo pipefail
           modal volume create call-time-backups >/dev/null 2>&1 || true
-          modal volume put call-time-backups "call-time-$STAMP.dump.gpg" / >/dev/null
+          modal volume put call-time-backups "call-time-$STAMP.dump.gpg" / 2>&1 | tail -3
           shred -u "call-time-$STAMP.dump.gpg"
-          modal volume ls call-time-backups / --json \
+          modal volume ls call-time-backups / --json > "$RUNNER_TEMP/list.json"
+          python -c "import json; print('Fields:', sorted(json.load(open('$RUNNER_TEMP/list.json'))[0]))"
+          cat "$RUNNER_TEMP/list.json" \
             | python -c "import json, sys; names = sorted(e.get('Filename') or e.get('path') or e.get('name') for e in json.load(sys.stdin)); print('\n'.join(names[:-14]))" \
             | while read -r old; do
                 if [ -n "$old" ]; then modal volume rm call-time-backups "$old" >/dev/null; fi
