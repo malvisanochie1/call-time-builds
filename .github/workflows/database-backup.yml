@@ -46,5 +46,7 @@ jobs:
           shred -u "call-time-$STAMP.dump.gpg"
           modal volume ls call-time-backups / --json \
             | python -c "import json, sys; names = sorted(e.get('Filename') or e.get('path') or e.get('name') for e in json.load(sys.stdin)); print('\n'.join(names[:-14]))" \
-            | while read -r old; do [ -n "$old" ] && modal volume rm call-time-backups "$old" >/dev/null; done
+            | while read -r old; do
+                if [ -n "$old" ]; then modal volume rm call-time-backups "$old" >/dev/null; fi
+              done
           echo "Backup stored."
